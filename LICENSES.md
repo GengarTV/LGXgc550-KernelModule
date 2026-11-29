@@ -79,10 +79,12 @@ The repository distinguishes original implementation code from upstream research
 | `kernel/gc550-cmd.c` | Øystein Lie (protocol researched by Chris Sawczuk) | `GPL-2.0-only OR MIT` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0), [`LICENSE-MIT`](LICENSE-MIT) |
 | `kernel/gc550-video.c` | Øystein Lie (framing formulas researched by Chris Sawczuk) | `GPL-2.0-only OR MIT` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0), [`LICENSE-MIT`](LICENSE-MIT) |
 | `kernel/gc550-audio.c` | Øystein Lie (packet format researched by Chris Sawczuk) | `GPL-2.0-only OR MIT` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0), [`LICENSE-MIT`](LICENSE-MIT) |
+| `kernel/gc550-i2c.c` | Øystein Lie | `GPL-2.0-only OR MIT` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0), [`LICENSE-MIT`](LICENSE-MIT) |
 | `kernel/gc550-regtables.h` | Øystein Lie (sequences reverse-engineered by Chris Sawczuk) | `GPL-2.0-only OR MIT` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0), [`LICENSE-MIT`](LICENSE-MIT) |
 | `Makefile` | Øystein Lie | `GPL-2.0-only OR MIT` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0), [`LICENSE-MIT`](LICENSE-MIT) |
 | `Kbuild` | Øystein Lie | `GPL-2.0-only OR MIT` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0), [`LICENSE-MIT`](LICENSE-MIT) |
 | `install.sh` | Øystein Lie | `GPL-2.0-only OR MIT` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0), [`LICENSE-MIT`](LICENSE-MIT) |
+| `uninstall.sh` | Øystein Lie | `GPL-2.0-only OR MIT` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0), [`LICENSE-MIT`](LICENSE-MIT) |
 | `PKGBUILD` | Øystein Lie | `GPL-2.0-only OR MIT` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0), [`LICENSE-MIT`](LICENSE-MIT) |
 | `LICENSE-MIT` | Øystein Lie | `MIT` (project license) | [`LICENSE-MIT`](LICENSE-MIT) |
 | `LICENSE-GPL-2.0` | Free Software Foundation | `GPL-2.0-only` | [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0) |

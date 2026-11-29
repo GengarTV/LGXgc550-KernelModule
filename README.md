@@ -10,7 +10,7 @@ Native, out-of-tree Linux kernel module providing plug-and-play video (`V4L2`) a
 
 | Component | Status | Details |
 |---|---|---|
-| **Driver Version** | **`0.6.0`** | Unified unconditional V4L2/Media Controller architecture with native kernel diagnostics (zero module parameters). |
+| **Driver Version** | **`0.7.0`** | Unified unconditional V4L2/Media Controller architecture, SAV-anchored 16 KiB FX3 DMA synchronization, and 57/57 V4L2 compliance (zero module parameters). |
 | **Supported Devices** | **GC550 (`07ca:4710`, `07ca:0550`)** | Fully supported and bare-metal verified on CachyOS / Arch Linux. *(Note: For the LGX2 / GC551 `07ca:0551`, use upstream [`lgx2userspace`](https://github.com/ChrisAJS/lgx2userspace)).* |
 | **V4L2 Video** | **1080p60 down to 480p60** | Uncompressed `YUYV` 4:2:2 video capture (`/dev/videoX` & `/dev/avermedia-gc550`). |
 | **ALSA Audio** | **48 kHz 16-bit Stereo** | Hardware HDMI LPCM audio demuxed directly to native ALSA card (`hw:GC550Audio,0`), visible in PipeWire / PulseAudio. |
@@ -107,6 +107,10 @@ If any issue occurs, see **[`TROUBLESHOOTING.md`](TROUBLESHOOTING.md)**.
 3. **Audio Requires Video Streaming:** The GC550 hardware multiplexes HDMI audio into the USB 3.0 video stream. The video node must be actively streaming (e.g. open in OBS) for audio samples to flow into ALSA.
 4. **Manual Resolution Matching:** The driver supports 1080p, 720p, 576p, 480p, and 640x480. Match your OBS canvas / capture resolution to your input signal.
 5. **Cold Bootstrap Delay (~1.1 s):** When a cold (uninitialized) GC550 is probed after USB insertion, the driver runs the 27-stage, 2,615-command bootstrap sequence (`~1.15 s` measured cold bootstrap; a 60.23% reduction in register operations from the original 6,576-step sequence, with the packed init blob compacted to 20,082 bytes in U2-B01-S3). Already-initialized boards skip cold replay via board-state detection, and subsequent opens start instantaneously.
+6. **Verification Scope & Unverified Features:**
+   - **Hardware-verified (`07ca:4710` on Titan/Niri):** `1920x1080p60` endurance/restarts and concurrent `48 kHz` ALSA capture (`0` XRUNs on silent HDMI input), functional capture at `720p60`, `576p50`, `480p60`, and `640x480p60`, Media Controller graph, and `v4l2-compliance 1.32.0 -s 60` (`57/57` passed, `0` failed, `1` intentional `V4L2_CID_DV_RX_POWER_PRESENT` warning).
+   - **Offline-replay-verified (`RV-01`..`RV-12`, `14/14` passing):** SAV-anchored `16 KiB` FX3 DMA swap entry/exit, odd-`16 KiB` phase shifts, mid-URB transitions, `-EPROTO` gap recovery, and sub-`16 KiB` discontinuities.
+   - **Unverified / Known Scope Limits:** Spontaneous live physical FX3 swapped-mode (`swap=1`), swapped-mode block parity on non-`1080p` resolutions, alternate USB PID `07ca:0550` hardware testing, DMABUF `--expbuf-device` export testing, USB suspend/resume handlers, and fixed `1/60` (`60 fps`) frame-interval reporting in `VIDIOC_ENUM_FRAMEINTERVALS` / `VIDIOC_G_PARM` (including `576p50`).
 
 ---
 

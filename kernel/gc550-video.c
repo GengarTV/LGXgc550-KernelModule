@@ -34,6 +34,7 @@
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <linux/media-bus-format.h>
+#include <linux/v4l2-dv-timings.h>
 #include <media/i2c/adv7511.h>
 #include <media/i2c/adv7604.h>
 #include <media/v4l2-common.h>
@@ -172,15 +173,45 @@ gc550_find_frame_size(u32 width, u32 height)
 	return NULL;
 }
 
+static void gc550_parser_set_sync_state(struct gc550_stream_parser *p,
+					enum gc550_sync_state next)
+{
+	WRITE_ONCE(p->sync_state, next);
+	p->swap_mode = (next == GC550_SYNC_SWAPPED);
+}
+
+static void gc550_parser_byte_reset(struct gc550_stream_parser *p)
+{
+	p->state = GC550_STATE_IDLE;
+	p->sav_b0 = 0;
+	p->hdr_pos = 0;
+	p->audio_rem = 0;
+	p->video_pos = 0;
+	p->marker_stage = 0;
+	p->last_sav_valid = false;
+	p->last_sav_mod32k = 0;
+}
+
+static void gc550_parser_invalidate_votes(struct gc550_stream_parser *p)
+{
+	p->swap_votes = 0;
+	p->vote_anchor_mod32k = 0;
+	p->last_sav_valid = false;
+	p->last_sav_mod32k = 0;
+}
+
 void gc550_parser_reset(struct gc550_stream_parser *parser)
 {
-	parser->state = GC550_STATE_IDLE;
-	parser->sav_b0 = 0;
-	parser->hdr_pos = 0;
-	parser->audio_rem = 0;
-	parser->video_pos = 0;
-	parser->marker_stage = 0;
+	gc550_parser_byte_reset(parser);
+	gc550_parser_invalidate_votes(parser);
 	parser->pair_pos = 0;
+	parser->raw_stream_pos = 0;
+	parser->cur_slice_raw_base = 0;
+	parser->pair_anchor_mod32k = 0;
+	parser->bad_frame_streak = 0;
+	parser->anchor_valid = false;
+	parser->in_reordered_chunk = false;
+	gc550_parser_set_sync_state(parser, GC550_SYNC_ACQUIRE);
 }
 
 static bool gc550_sav_hdr_valid(const u8 *h)
@@ -253,7 +284,54 @@ static void gc550_abort_video_frame(struct gc550_dev *dev)
 	p->video_pos = 0;
 }
 
-static void gc550_reserve_video_frame(struct gc550_dev *dev)
+/**
+ * gc550_parser_exit_swapped - Exit SYNC_SWAPPED preserving continuous wire epoch
+ *
+ * Called when bad_frame_streak reaches threshold on status==0 wire data (C4):
+ * invalidates pair anchor and discards any partial pair staging while keeping
+ * raw_stream_pos intact so ACQUIRE can re-lock on incoming bytes.
+ */
+static void gc550_parser_exit_swapped(struct gc550_dev *dev)
+{
+	struct gc550_stream_parser *p = &dev->parser;
+
+	gc550_abort_video_frame(dev);
+	gc550_parser_byte_reset(p);
+	gc550_parser_invalidate_votes(p);
+	p->anchor_valid = false;
+	p->pair_anchor_mod32k = 0;
+	p->bad_frame_streak = 0;
+	p->pair_pos = 0;
+	gc550_parser_set_sync_state(p, GC550_SYNC_ACQUIRE);
+	dev_info_ratelimited(&dev->intf->dev,
+			     "Exiting FX3 DMA swapped mode -> SYNC_ACQUIRE\n");
+}
+
+/**
+ * gc550_parser_note_bad_frame - Update swap/bad-frame streak on frame errors
+ *
+ * Returns true if the error caused an exit from GC550_SYNC_SWAPPED into
+ * GC550_SYNC_ACQUIRE (caller must abort any open frame construction).
+ */
+static bool gc550_parser_note_bad_frame(struct gc550_dev *dev)
+{
+	struct gc550_stream_parser *p = &dev->parser;
+
+	gc550_parser_invalidate_votes(p);
+	if (p->sync_state != GC550_SYNC_SWAPPED)
+		return false;
+
+	p->bad_frame_streak++;
+	if (p->bad_frame_streak >= 2) {
+		gc550_parser_exit_swapped(dev);
+		return true;
+	}
+
+	return false;
+}
+
+static void gc550_reserve_video_frame(struct gc550_dev *dev, bool sav_valid,
+				      u16 sav_mod32k)
 {
 	struct gc550_stream_parser *p = &dev->parser;
 	struct gc550_buffer *abort_buf = NULL;
@@ -271,9 +349,14 @@ static void gc550_reserve_video_frame(struct gc550_dev *dev)
 				    "Aborting unclosed frame (seq=%llu, video_pos=%u)\n",
 				    p->current_frame_sequence, p->video_pos);
 		gc550_finish_buffer(dev, abort_buf, VB2_BUF_STATE_ERROR);
+		if (gc550_parser_note_bad_frame(dev))
+			return;
 	}
 
-	p->current_frame_sequence = p->frame_sequence++;
+	p->last_sav_valid = sav_valid;
+	p->last_sav_mod32k = sav_valid ? sav_mod32k : 0;
+	p->current_frame_sequence = p->frame_sequence;
+	WRITE_ONCE(p->frame_sequence, p->frame_sequence + 1);
 	p->sav_b0 = p->hdr_buf[0];
 	p->video_pos = 0;
 	p->state = GC550_STATE_VIDEO_DATA;
@@ -331,32 +414,49 @@ static void gc550_complete_video_frame(struct gc550_dev *dev, u8 eav_c0)
 	spin_unlock_irqrestore(&dev->queue_lock, flags);
 
 	/*
-	 * Detect 16 KiB FX3 ping-pong DMA swap:
-	 * In swapped state, EAV(N-1) arrives ~18,432 bytes after SAV(N) with
-	 * eav_c0 != sav_b0. If two consecutive SAV->EAV pairs exhibit this,
-	 * toggle swap_mode to un-swap 16 KiB pairs.
+	 * Detect 16 KiB FX3 ping-pong DMA swap in pass-through mode:
+	 * In swapped state, EAV(N-1) arrives <=32 KiB after SAV(N) with
+	 * eav_c0 != sav_b0. Require two consecutive agreeing sav_mod32k offsets
+	 * (any mod 32 KiB value) to lock pair_anchor_mod32k and enter SWAPPED.
 	 */
-	if (p->video_pos <= GC550_SWAP_SPAN_LIMIT && eav_c0 != p->sav_b0) {
-		p->swap_votes++;
-		dev_dbg_ratelimited(&dev->intf->dev,
-				    "FX3 DMA swap vote %u/2 (sav=0x%02x, eav=0x%02x, span=%u)\n",
-				    p->swap_votes, p->sav_b0, eav_c0,
-				    p->video_pos);
-		if (p->swap_votes >= 2) {
-			p->swap_mode = !p->swap_mode;
-			p->swap_votes = 0;
-			p->pair_pos = 0;
-			dev_info_ratelimited(&dev->intf->dev,
-					     "FX3 16 KiB DMA buffer order switched to %s\n",
-					     p->swap_mode ? "SWAPPED" : "NORMAL");
+	if (p->sync_state != GC550_SYNC_SWAPPED &&
+	    p->video_pos <= GC550_SWAP_SPAN_LIMIT && eav_c0 != p->sav_b0) {
+		if (!p->in_reordered_chunk && p->last_sav_valid) {
+			u16 cand = p->last_sav_mod32k;
+
+			if (p->swap_votes >= 1 &&
+			    cand == p->vote_anchor_mod32k) {
+				p->pair_anchor_mod32k = cand;
+				p->anchor_valid = true;
+				p->swap_votes = 0;
+				p->vote_anchor_mod32k = 0;
+				p->bad_frame_streak = 0;
+				p->pair_pos = 0;
+				gc550_parser_set_sync_state(p,
+							    GC550_SYNC_SWAPPED);
+				dev_info_ratelimited(&dev->intf->dev,
+						     "FX3 16 KiB DMA buffer order switched to SWAPPED (anchor=%u%s)\n",
+						     p->pair_anchor_mod32k,
+						     (cand & (GC550_FX3_DMA_BUF_SIZE - 1)) ?
+						     ", displaced" : "");
+			} else {
+				p->vote_anchor_mod32k = cand;
+				p->swap_votes = 1;
+				dev_dbg_ratelimited(&dev->intf->dev,
+						    "FX3 DMA swap vote 1/2 (sav=0x%02x, eav=0x%02x, span=%u, anchor=%u)\n",
+						    p->sav_b0, eav_c0,
+						    p->video_pos, cand);
+			}
+		} else {
+			gc550_parser_invalidate_votes(p);
 		}
+		p->last_sav_valid = false;
+		p->last_sav_mod32k = 0;
 		if (buf)
 			gc550_finish_buffer(dev, buf, VB2_BUF_STATE_ERROR);
 		p->video_pos = 0;
 		return;
 	}
-
-	p->swap_votes = 0;
 
 	/*
 	 * Accept a span within one 16 KiB FX3 DMA quantum of the selected
@@ -373,6 +473,7 @@ static void gc550_complete_video_frame(struct gc550_dev *dev, u8 eav_c0)
 		if (buf)
 			gc550_finish_buffer(dev, buf, VB2_BUF_STATE_ERROR);
 		p->video_pos = 0;
+		gc550_parser_note_bad_frame(dev);
 		return;
 	}
 
@@ -389,6 +490,30 @@ static void gc550_complete_video_frame(struct gc550_dev *dev, u8 eav_c0)
 	}
 
 	p->video_pos = 0;
+	gc550_parser_invalidate_votes(p);
+	if (eav_c0 == p->sav_b0) {
+		if (p->sync_state == GC550_SYNC_ACQUIRE)
+			gc550_parser_set_sync_state(p, GC550_SYNC_NORMAL);
+		else if (p->sync_state == GC550_SYNC_SWAPPED)
+			p->bad_frame_streak = 0;
+	}
+}
+
+/*
+ * Derive the pass-through SAV start coordinate modulo 32 KiB within the
+ * current raw_stream_pos epoch. Never valid for reordered pair halves or
+ * for a SAV whose prefix began before the epoch origin.
+ */
+static bool gc550_sav_raw_anchor(const struct gc550_stream_parser *p,
+				 size_t hdr_end_idx, u16 *mod32k)
+{
+	u64 raw_end = p->cur_slice_raw_base + (u64)hdr_end_idx;
+
+	if (p->in_reordered_chunk || raw_end < 8ULL)
+		return false;
+
+	*mod32k = (u16)((raw_end - 8ULL) & (GC550_PAIR_BUF_SIZE - 1));
+	return true;
 }
 
 static bool gc550_is_marker_type(u8 b)
@@ -439,15 +564,23 @@ static void gc550_parse_ordered_bytes(struct gc550_dev *dev,
 			p->hdr_buf[p->hdr_pos++] = data[i++];
 			if (p->hdr_pos == 4) {
 				if (gc550_sav_hdr_valid(p->hdr_buf)) {
-					gc550_reserve_video_frame(dev);
+					u16 sav_mod32k = 0;
+					bool sav_valid =
+						gc550_sav_raw_anchor(p, i, &sav_mod32k);
+
+					gc550_reserve_video_frame(dev,
+								  sav_valid,
+								  sav_mod32k);
 				} else {
-					p->desync_count++;
+					WRITE_ONCE(p->desync_count,
+						   p->desync_count + 1);
 					dev_dbg_ratelimited(&dev->intf->dev,
 							    "SAV checksum mismatch (desyncs=%u, b0=0x%02x)\n",
 							    p->desync_count,
 							    p->hdr_buf[0]);
 					p->state = GC550_STATE_IDLE;
 					gc550_abort_video_frame(dev);
+					gc550_parser_note_bad_frame(dev);
 				}
 			}
 			continue;
@@ -457,7 +590,8 @@ static void gc550_parse_ordered_bytes(struct gc550_dev *dev,
 			if (p->hdr_pos == 5) {
 				if (gc550_eav_hdr_valid(p->hdr_buf)) {
 					if (p->hdr_buf[0] != p->sav_b0) {
-						p->desync_count++;
+						WRITE_ONCE(p->desync_count,
+							   p->desync_count + 1);
 						dev_dbg_ratelimited(&dev->intf->dev,
 								    "EAV seq mismatch (desyncs=%u, sav=0x%02x, eav=0x%02x, pos=%u)\n",
 								    p->desync_count,
@@ -468,7 +602,8 @@ static void gc550_parse_ordered_bytes(struct gc550_dev *dev,
 					gc550_complete_video_frame(dev, p->hdr_buf[0]);
 					p->state = GC550_STATE_POST_EAV;
 				} else {
-					p->desync_count++;
+					WRITE_ONCE(p->desync_count,
+						   p->desync_count + 1);
 					dev_dbg_ratelimited(&dev->intf->dev,
 							    "EAV checksum mismatch (desyncs=%u, c0=0x%02x, pos=%u)\n",
 							    p->desync_count,
@@ -476,6 +611,7 @@ static void gc550_parse_ordered_bytes(struct gc550_dev *dev,
 							    p->video_pos);
 					p->state = GC550_STATE_IDLE;
 					gc550_abort_video_frame(dev);
+					gc550_parser_note_bad_frame(dev);
 				}
 			}
 			continue;
@@ -495,7 +631,7 @@ static void gc550_parse_ordered_bytes(struct gc550_dev *dev,
 			size_t avail = len - i;
 			size_t take = min_t(size_t, avail, p->audio_rem);
 
-			p->audio_bytes += take;
+			WRITE_ONCE(p->audio_bytes, p->audio_bytes + take);
 			gc550_audio_push_samples(dev, &data[i], take);
 			i += take;
 			p->audio_rem -= take;
@@ -590,38 +726,106 @@ static void gc550_parse_ordered_bytes(struct gc550_dev *dev,
 void gc550_parse_stream_chunk(struct gc550_dev *dev, const u8 *data, size_t len)
 {
 	struct gc550_stream_parser *p = &dev->parser;
+	bool unaligned_len = (len & (GC550_FX3_DMA_BUF_SIZE - 1)) != 0;
 
-	if (!p->swap_mode || !p->pair_buf) {
-		gc550_parse_ordered_bytes(dev, data, len);
-		return;
+	while (len > 0) {
+		if (p->sync_state != GC550_SYNC_SWAPPED ||
+		    !p->anchor_valid || !p->pair_buf) {
+			u32 slice_rem = GC550_FX3_DMA_BUF_SIZE -
+					(u32)(p->raw_stream_pos &
+					      (GC550_FX3_DMA_BUF_SIZE - 1));
+			size_t step = min_t(size_t, len, slice_rem);
+
+			p->in_reordered_chunk = false;
+			p->cur_slice_raw_base = p->raw_stream_pos;
+			gc550_parse_ordered_bytes(dev, data, step);
+			p->raw_stream_pos += step;
+			data += step;
+			len -= step;
+			continue;
+		}
+
+		/*
+		 * Swapped FX3 DMA mode: align pair_buf[0] strictly to
+		 * rel_32k == 0 relative to pair_anchor_mod32k, then accumulate
+		 * 32 KiB pairs and emit Half 1 before Half 0.
+		 */
+		if (p->pair_pos == 0) {
+			u32 raw_mod32k = (u32)(p->raw_stream_pos &
+					       (GC550_PAIR_BUF_SIZE - 1));
+			u32 rel_32k = (raw_mod32k + GC550_PAIR_BUF_SIZE -
+				       p->pair_anchor_mod32k) &
+				      (GC550_PAIR_BUF_SIZE - 1);
+
+			if (rel_32k != 0) {
+				size_t skip = min_t(size_t, len,
+						    GC550_PAIR_BUF_SIZE -
+						    rel_32k);
+
+				gc550_abort_video_frame(dev);
+				gc550_parser_byte_reset(p);
+				p->raw_stream_pos += skip;
+				data += skip;
+				len -= skip;
+				continue;
+			}
+		}
+
+		{
+			size_t space = GC550_PAIR_BUF_SIZE - p->pair_pos;
+			size_t copy = min(len, space);
+
+			memcpy(p->pair_buf + p->pair_pos, data, copy);
+			p->pair_pos += copy;
+			p->raw_stream_pos += copy;
+			data += copy;
+			len -= copy;
+
+			if (p->pair_pos == GC550_PAIR_BUF_SIZE) {
+				p->pair_pos = 0;
+
+				/* Dispatch Half 1 first */
+				p->in_reordered_chunk = true;
+				gc550_parse_ordered_bytes(dev,
+							  p->pair_buf + GC550_FX3_DMA_BUF_SIZE,
+							  GC550_FX3_DMA_BUF_SIZE);
+				p->in_reordered_chunk = false;
+
+				/* Discard Half 0 cleanly if Half 1 exited SWAPPED */
+				if (p->sync_state != GC550_SYNC_SWAPPED ||
+				    !p->anchor_valid)
+					continue;
+
+				/* Dispatch Half 0 second */
+				p->in_reordered_chunk = true;
+				gc550_parse_ordered_bytes(dev,
+							  p->pair_buf,
+							  GC550_FX3_DMA_BUF_SIZE);
+				p->in_reordered_chunk = false;
+			}
+		}
 	}
 
 	/*
-	 * Swapped FX3 DMA mode: accumulate 32 KiB pairs and emit the second
-	 * 16 KiB half before the first 16 KiB half.
+	 * A status==0 URB whose length is not a 16 KiB multiple breaks the
+	 * wire 16 KiB grid: discard partial pair state and start a fresh epoch.
+	 * pair_pos may legitimately be any value at a URB boundary when the
+	 * confirmed anchor is displaced (pair_pos == rel_32k across URBs).
 	 */
-	while (len > 0) {
-		size_t space = GC550_PAIR_BUF_SIZE - p->pair_pos;
-		size_t copy = min(len, space);
-
-		memcpy(p->pair_buf + p->pair_pos, data, copy);
-		p->pair_pos += copy;
-		data += copy;
-		len -= copy;
-
-		if (p->pair_pos == GC550_PAIR_BUF_SIZE) {
-			p->pair_pos = 0;
-
-			/* Dispatch Half 1 first */
-			gc550_parse_ordered_bytes(dev,
-						  p->pair_buf + GC550_FX3_DMA_BUF_SIZE,
-						  GC550_FX3_DMA_BUF_SIZE);
-
-			/* Dispatch Half 0 second */
-			gc550_parse_ordered_bytes(dev,
-						  p->pair_buf,
-						  GC550_FX3_DMA_BUF_SIZE);
+	if (unaligned_len) {
+		if (p->sync_state == GC550_SYNC_SWAPPED || p->pair_pos != 0) {
+			gc550_abort_video_frame(dev);
+			gc550_parser_byte_reset(p);
 		}
+		gc550_parser_invalidate_votes(p);
+		p->pair_pos = 0;
+		p->raw_stream_pos = 0;
+		p->cur_slice_raw_base = 0;
+		p->pair_anchor_mod32k = 0;
+		p->bad_frame_streak = 0;
+		p->anchor_valid = false;
+		p->in_reordered_chunk = false;
+		gc550_parser_set_sync_state(p, GC550_SYNC_ACQUIRE);
 	}
 }
 
@@ -846,9 +1050,9 @@ static int gc550_start_streaming(struct vb2_queue *vq, unsigned int count)
 	int ret;
 
 	gc550_parser_reset(&dev->parser);
-	dev->parser.frame_sequence = 0;
+	WRITE_ONCE(dev->parser.frame_sequence, 0);
 	dev->parser.current_frame_sequence = 0;
-	dev->parser.audio_bytes = 0;
+	WRITE_ONCE(dev->parser.audio_bytes, 0);
 	if (READ_ONCE(dev->disconnected)) {
 		gc550_return_all_buffers(dev, VB2_BUF_STATE_QUEUED);
 		return -ENODEV;
@@ -926,6 +1130,7 @@ static void gc550_stop_streaming(struct vb2_queue *vq)
 		 "Stream stopped: frames=%llu, audio_bytes=%llu, desyncs=%u, swap_mode=%d\n",
 		 dev->parser.frame_sequence, dev->parser.audio_bytes,
 		 dev->parser.desync_count, dev->parser.swap_mode);
+	gc550_parser_reset(&dev->parser);
 }
 
 static const struct vb2_ops gc550_vb2_ops = {
@@ -1009,6 +1214,7 @@ static int gc550_vidioc_s_fmt_vid_cap(struct file *file, void *priv,
 
 	gc550_vidioc_try_fmt_vid_cap(file, priv, f);
 	dev->pix_fmt = f->fmt.pix;
+	gc550_parser_reset(&dev->parser);
 	return 0;
 }
 
@@ -1076,31 +1282,56 @@ static int gc550_vidioc_g_dv_timings(struct file *file, void *priv,
 				ADV76XX_PAD_HDMI_PORT_A, timings);
 }
 
-static int gc550_vidioc_s_dv_timings(struct file *file, void *priv,
-				     struct v4l2_dv_timings *timings)
+static bool gc550_check_dv_timings(const struct v4l2_dv_timings *t, void *hdl)
 {
-	struct gc550_dev *dev = video_drvdata(file);
-	struct v4l2_dv_timings current_timings;
-	const struct v4l2_frmsize_discrete *size;
+	if (t->type != V4L2_DV_BT_656_1120)
+		return false;
+
+	return !!gc550_find_frame_size(t->bt.width, t->bt.height);
+}
+
+static int gc550_get_dv_timings_cap(struct gc550_dev *dev,
+				    struct v4l2_dv_timings_cap *cap)
+{
 	int ret;
 
 	if (!dev->sd_adv7604)
 		return -ENODATA;
 
-	if (vb2_is_busy(&dev->vb_queue))
-		return -EBUSY;
+	memset(cap, 0, sizeof(*cap));
+	cap->pad = ADV76XX_PAD_HDMI_PORT_A;
+	ret = v4l2_subdev_call(dev->sd_adv7604, pad, dv_timings_cap, cap);
+	cap->pad = 0;
 
-	if (timings->type != V4L2_DV_BT_656_1120)
-		return -EINVAL;
+	return ret;
+}
 
-	size = gc550_find_frame_size(timings->bt.width, timings->bt.height);
-	if (!size)
+static int gc550_vidioc_s_dv_timings(struct file *file, void *priv,
+				     struct v4l2_dv_timings *timings)
+{
+	struct gc550_dev *dev = video_drvdata(file);
+	struct v4l2_dv_timings_cap cap;
+	struct v4l2_dv_timings current_timings;
+	int ret;
+
+	ret = gc550_get_dv_timings_cap(dev, &cap);
+	if (ret < 0)
+		return ret;
+
+	if (!v4l2_valid_dv_timings(timings, &cap,
+				   gc550_check_dv_timings, NULL))
 		return -EINVAL;
 
 	ret = v4l2_subdev_call(dev->sd_adv7604, pad, g_dv_timings,
 			       ADV76XX_PAD_HDMI_PORT_A, &current_timings);
-	if (ret == 0 && v4l2_match_dv_timings(&current_timings, timings, 0, false))
+	if (ret == 0 &&
+	    v4l2_match_dv_timings(&current_timings, timings, 0, false) &&
+	    dev->pix_fmt.width == timings->bt.width &&
+	    dev->pix_fmt.height == timings->bt.height)
 		return 0;
+
+	if (vb2_is_busy(&dev->vb_queue))
+		return -EBUSY;
 
 	ret = v4l2_subdev_call(dev->sd_adv7604, pad, s_dv_timings,
 			       ADV76XX_PAD_HDMI_PORT_A, timings);
@@ -1114,6 +1345,7 @@ static int gc550_vidioc_s_dv_timings(struct file *file, void *priv,
 
 	/* Reapply ADV7604 pad format so Pad 6 matches the newly set DV timings */
 	gc550_configure_adv7604(dev);
+	gc550_parser_reset(&dev->parser);
 
 	return 0;
 }
@@ -1134,6 +1366,10 @@ static int gc550_vidioc_enum_dv_timings(struct file *file, void *priv,
 					struct v4l2_enum_dv_timings *timings)
 {
 	struct gc550_dev *dev = video_drvdata(file);
+	struct v4l2_enum_dv_timings sub_timings;
+	u32 valid_idx = 0;
+	u32 sub_idx;
+	int ret;
 
 	if (timings->pad != 0)
 		return -EINVAL;
@@ -1141,8 +1377,26 @@ static int gc550_vidioc_enum_dv_timings(struct file *file, void *priv,
 	if (!dev->sd_adv7604)
 		return -ENODATA;
 
-	timings->pad = ADV76XX_PAD_HDMI_PORT_A;
-	return v4l2_subdev_call(dev->sd_adv7604, pad, enum_dv_timings, timings);
+	for (sub_idx = 0; ; sub_idx++) {
+		memset(&sub_timings, 0, sizeof(sub_timings));
+		sub_timings.index = sub_idx;
+		sub_timings.pad = ADV76XX_PAD_HDMI_PORT_A;
+
+		ret = v4l2_subdev_call(dev->sd_adv7604, pad, enum_dv_timings,
+				       &sub_timings);
+		if (ret < 0)
+			return ret;
+
+		if (!gc550_check_dv_timings(&sub_timings.timings, NULL))
+			continue;
+
+		if (valid_idx == timings->index) {
+			timings->timings = sub_timings.timings;
+			memset(timings->reserved, 0, sizeof(timings->reserved));
+			return 0;
+		}
+		valid_idx++;
+	}
 }
 
 static int gc550_vidioc_dv_timings_cap(struct file *file, void *priv,
@@ -1153,11 +1407,7 @@ static int gc550_vidioc_dv_timings_cap(struct file *file, void *priv,
 	if (cap->pad != 0)
 		return -EINVAL;
 
-	if (!dev->sd_adv7604)
-		return -ENODATA;
-
-	cap->pad = ADV76XX_PAD_HDMI_PORT_A;
-	return v4l2_subdev_call(dev->sd_adv7604, pad, dv_timings_cap, cap);
+	return gc550_get_dv_timings_cap(dev, cap);
 }
 
 static int gc550_vidioc_g_parm(struct file *file, void *priv,
@@ -1182,13 +1432,14 @@ static int gc550_vidioc_s_parm(struct file *file, void *priv,
 static int gc550_vidioc_log_status(struct file *file, void *priv)
 {
 	struct gc550_dev *dev = video_drvdata(file);
+	bool swapped = READ_ONCE(dev->parser.sync_state) == GC550_SYNC_SWAPPED;
 
 	dev_info(&dev->intf->dev,
 		 "Stream: active=%d, fmt=%ux%u, frames=%llu, audio_bytes=%llu, desyncs=%u, swap=%d\n",
 		 READ_ONCE(dev->streaming), dev->pix_fmt.width,
-		 dev->pix_fmt.height, dev->parser.frame_sequence,
-		 dev->parser.audio_bytes, dev->parser.desync_count,
-		 dev->parser.swap_mode);
+		 dev->pix_fmt.height, READ_ONCE(dev->parser.frame_sequence),
+		 READ_ONCE(dev->parser.audio_bytes),
+		 READ_ONCE(dev->parser.desync_count), swapped);
 	v4l2_device_call_all(&dev->v4l2_dev, 0, core, log_status);
 	return 0;
 }
@@ -1212,6 +1463,8 @@ static const struct v4l2_ioctl_ops gc550_ioctl_ops = {
 	.vidioc_g_parm              = gc550_vidioc_g_parm,
 	.vidioc_s_parm              = gc550_vidioc_s_parm,
 	.vidioc_log_status          = gc550_vidioc_log_status,
+	.vidioc_subscribe_event     = v4l2_src_change_event_subscribe,
+	.vidioc_unsubscribe_event   = v4l2_event_unsubscribe,
 
 	.vidioc_reqbufs             = vb2_ioctl_reqbufs,
 	.vidioc_create_bufs         = vb2_ioctl_create_bufs,
@@ -1248,6 +1501,7 @@ static void gc550_subdevs_unregister(struct gc550_dev *dev)
 
 static int gc550_subdevs_register(struct gc550_dev *dev)
 {
+	struct v4l2_dv_timings default_timings = V4L2_DV_BT_CEA_1920X1080P60;
 	int ret;
 
 	if (!dev->i2c_registered || !dev->v4l2_registered)
@@ -1306,6 +1560,16 @@ static int gc550_subdevs_register(struct gc550_dev *dev)
 		 "Registered V4L2 subdevices: %s (0x%02x) and %s (0x%02x)\n",
 		 dev->sd_adv7604->name, gc550_adv7604_board_info.addr,
 		 dev->sd_adv7511->name, gc550_adv7511_board_info.addr);
+
+	ret = v4l2_subdev_call(dev->sd_adv7604, pad, s_dv_timings,
+			       ADV76XX_PAD_HDMI_PORT_A, &default_timings);
+	if (ret < 0) {
+		dev_err(&dev->intf->dev,
+			"Failed to initialize adv7604 default timings: %d\n",
+			ret);
+		gc550_subdevs_unregister(dev);
+		return ret;
+	}
 
 	ret = gc550_configure_adv7604(dev);
 	if (ret < 0) {

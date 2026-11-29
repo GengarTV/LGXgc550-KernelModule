@@ -158,13 +158,13 @@ Please install your distribution's matching kernel headers:
 	fi
 
 	if [[ "${adv7604_found}" == "true" && "${adv7511_found}" == "true" ]]; then
-		ok "Subdevice dependencies verified in kernel tree: adv7604, adv7511_v4l2 (subdev_mode=1 supported)"
+		ok "Subdevice dependencies verified in kernel tree: adv7604, adv7511_v4l2 (unified subdevice graph supported)"
 	else
 		warn "Subdevice module availability:"
 		warn "  adv7604:      $(if [[ "${adv7604_found}" == "true" ]]; then echo "FOUND"; else echo "NOT FOUND"; fi)"
 		warn "  adv7511_v4l2: $(if [[ "${adv7511_found}" == "true" ]]; then echo "FOUND"; else echo "NOT FOUND"; fi)"
-		warn "Note: If either module is missing, gc550 will operate in standard mode (subdev_mode=0)."
-		warn "      subdev_mode=1 cannot be used until in-tree subdevice drivers are available."
+		warn "Note: adv7604 and adv7511_v4l2 are required at runtime by the unified V4L2 subdevice architecture."
+		warn "      USB probe will fail with -ENODEV until both in-tree subdevice drivers are available."
 	fi
 
 	# 8. Check existing DKMS registrations
@@ -731,12 +731,12 @@ See build log in /var/lib/dkms/${PKG_NAME}/${PKG_VER}/build/make.log"
 			warn "  Newly installed srcversion:   ${installed_srcversion}"
 			warn "Per safety rules, active modules are not unloaded automatically."
 			warn "To activate the new module, perform a controlled reload when idle:"
-			warn "  sudo modprobe -r gc550 && sudo modprobe gc550 subdev_mode=1"
+			warn "  sudo modprobe -r gc550 && sudo modprobe gc550"
 			warn "or simply reboot your system."
 			warn "----------------------------------------------------------------------"
 		else
 			ok "Module is not currently loaded. You can load it anytime using:"
-			info "  sudo modprobe gc550 subdev_mode=1"
+			info "  sudo modprobe gc550"
 		fi
 	else
 		warn "modinfo could not resolve installed path for ${MOD_NAME}."

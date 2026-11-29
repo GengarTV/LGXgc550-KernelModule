@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.0] - 2026-11-29
+
+### Changed
+- **Release Milestone `0.7.0` (SAV-Anchored Synchronization + `57/57` V4L2 Compliance — Upstream-Preparation Baseline):**
+  - Promoted `GC550_DRIVER_VERSION`, `dkms.conf`, `PKGBUILD`, and `uninstall.sh` fallback metadata from `0.6.0` to `0.7.0`.
+- **SAV-Anchored Stream Parser Synchronization Architecture (U2 / E1.9-S6-B, cleaned in S7-A):**
+  - Replaced binary `swap_mode` toggling and URB-origin `32 KiB` pairing in `kernel/gc550.h` and `kernel/gc550-video.c` with a 3-state synchronization machine (`GC550_SYNC_ACQUIRE`, `GC550_SYNC_NORMAL`, `GC550_SYNC_SWAPPED`).
+  - Added pass-through `16 KiB` logical slicing (`slice_rem = 16384 - (raw_stream_pos & 0x3FFF)`), `gc550_sav_raw_anchor()` (`mod 32 KiB` SAV phase capture accepting all `0..32,767` offsets without `(sav_raw_start & 0x3FFF) == 0` rejection gating), two-vote agreement confirmation with tentative vote contradiction replacement, anchor-relative `rel_32k` pairing with entry alignment-tail discard, and mandatory mid-pair `sync_state` re-check discarding Half 0 cleanly on exit.
+  - Added asymmetric swap-mode exit (`bad_frame_streak >= 2` across `EAV_SPAN_ERR`, short swap-span, `SAV_CSUM_ERR`, `EAV_CSUM_ERR`, and `UNCLOSED_ABORT`, preserving continuous `raw_stream_pos` epoch) and full epoch resets (`STREAMON`, `STREAMOFF`, non-cancel `urb->status != 0`, non-`16 KiB` `status == 0` URBs, `VIDIOC_S_FMT`, `VIDIOC_S_DV_TIMINGS`).
+  - Updated `gc550_vidioc_log_status()` and parser counter updates (`frame_sequence`, `audio_bytes`, `desync_count`, `sync_state`) to use `READ_ONCE()` / `WRITE_ONCE()`.
+  - **S7-A Cleanup:** Removed all temporary E1.9-S1 passive restart telemetry types, fields, and hooks cleanly (`0` remaining `e19` symbols; `-4,482 B` `.text`).
+- **Targeted V4L2 Compliance Remediations (U2 / E1.9-S8):**
+  - **`REM-B02-002` (`VIDIOC_ENUM_DV_TIMINGS` Filtering):** Added `gc550_check_dv_timings()` and `gc550_get_dv_timings_cap()` in `kernel/gc550-video.c`, filtering `adv7604`'s enumerated DV timings against the `5` supported `gc550_frame_sizes[]` geometries while preserving subdevice exclusions (such as `1280x720p30`), yielding `15` mutually valid progressive timings (`indices 0..14`).
+  - **`COMP-S7E-001` (`VIDIOC_S_DV_TIMINGS` Ordering & Probe Sync):** Reordered `gc550_vidioc_s_dv_timings()` to validate timing bounds/geometry first (`v4l2_valid_dv_timings()` $\rightarrow$ `-EINVAL` even when busy), return `0` immediately on an identical-timing + matching-`pix_fmt` no-op, and enforce `vb2_is_busy()` (`-EBUSY`) only before actual timing/format changes; synchronized initial `adv7604` `s_dv_timings` to `1920x1080p60` in `gc550_subdevs_register()`.
+  - **`COMP-S7E-002` (V4L2 Source-Change Event Subscriptions):** Wired `.vidioc_subscribe_event = v4l2_src_change_event_subscribe` and `.vidioc_unsubscribe_event = v4l2_event_unsubscribe` in `gc550_ioctl_ops` (`V4L2_CID_DV_RX_POWER_PRESENT` left intentionally unwired because `gc550` keeps subdevice control handlers separate from `/dev/videoX` and disables `ADV7604 INT1`).
+- **Release Candidate Audit, Installer & Documentation Fixes (U2 / E1.9-S9):**
+  - Removed obsolete `subdev_mode=1` / `subdev_mode=0` module-loading instructions from `install.sh`.
+  - Documented `kernel/gc550-i2c.c` and `uninstall.sh` in `LICENSES.md`, corrected `ADV7604 IO[0x02]` bitmask and USB 2.0 probe-warning wording in `docs/HARDWARE-COMPATIBILITY.md`, and added explicit live-hardware vs. offline-replay verification scope in `README.md`.
+
+### Verified
+- **Clean Target Build & Static Analysis (`S7-B` & `S8`, Titan `7.3.6-3-cachyos`, `clang 23.1.5` ThinLTO):**
+  - `S8` clean `make V=1 W=1` exited `0` with `0` warnings and `0` errors (`srcversion: DEACE31ECDCB51A2F174817`, `size`: `text=67179, data=4176, bss=0`, valid `.BTF` ELF sections, `SHA-256: 47a8c4ec682045c8722882c3d6042a697d5c20c31294f3b8157647a5bb384e57`); `checkpatch.pl --strict` on the cumulative S8 diff (`654` lines) passed with **`0` errors, `0` warnings, `0` checks**. *(Prior `S7-B` baseline: `srcversion: 1990034AFABF5C45A619332`, `SHA-256: 4a789aa6334360f3e17fa1d60b843d28f870b120d5a634c996b467e063d7fbd9`.)*
+- **Deterministic Offline Replay (`RV-01`..`RV-12`, 14 sub-vectors, ASan/UBSan):**
+  - Passed **`14 PASS, 0 FAIL`** (`0` frame mismatches, `0` corrupt/out-of-order PCM bytes, byte-exact golden SHA-256 verification) on both cleaned S7-A and S8 parser code (matching S6-B `14/14` vs. **`6 PASS, 8 FAIL`** on pre-S6-B E1.9-S1 baseline).
+- **Controlled Titan Hardware Verification (`S6-B`, `S7-C/D/E` & `S8`):**
+  - **S6-B (with S1 telemetry, `srcversion: 8D343CEB7AB71312AEAF3AB`):** Cycles 1–3 (`1080p60`, `120` frames each) passed (`60.03`/`59.93`/`60.03 fps`, `desyncs=0, swap_mode=0`, first SAVs `175 / 251 / 228 × 16 KiB`).
+  - **S7-C (`1080p60`, cleaned module `1990034AFABF5C45A619332`):** Explicitly set `S_DV_TIMINGS` + `S_FMT`; `2` cycles (`120` frames each, `60.02 fps`, `desyncs=0, swap_mode=0`); lower enumerated modes (`720p`, `576p`, `480p`, `640x480`) unavailable on fixed `1080p60` HDMI source.
+  - **S7-D Concurrent V4L2 + ALSA:** `300` video frames (`59.99–60.03 fps`) alongside `3.000 s` `48 kHz S16_LE` stereo ALSA capture (`576,000 B` PCM, `0` XRUNs, `desyncs=0`; silent HDMI audio input / A/V lip-sync offset unmeasured).
+  - **S7-E $\rightarrow$ S8 `v4l2-compliance 1.32.0` (`-s 60`):** Improved from `S7-E` (`46/57` passed, `11` failed, `1` warning) to **`S8` (`srcversion: DEACE31ECDCB51A2F174817`): `57/57` Succeeded, `0` Failed, `1` Warning (`V4L2_CID_DV_RX_POWER_PRESENT not found for input 0`)**, with all `8` MMAP/USERPTR streaming tests, `VIDIOC_ENUM/G/S/QUERY_DV_TIMINGS`, `VIDIOC_REQBUFS/CREATE_BUFS/QUERYBUF`, and `VIDIOC_(UN)SUBSCRIBE_EVENT` passing (`test DMABUF` untested without `--expbuf-device`), followed by `1920x1080p60 YUYV` restore and `120`-frame sanity capture (`59.92 fps`, `desyncs=0, swap=0`). *(Limitations: Live physical FX3 swap, non-`1080p` swap parity, and live non-`16 KiB` URBs remain offline-replay-verified only.)*
+
+---
+
 ## [0.6.0] - 2026-11-22
 
 ### Changed

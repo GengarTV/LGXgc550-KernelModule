@@ -550,42 +550,51 @@ PROCEDURE SET_VIDEO_FORMAT(requested_format)
 
     Validate and normalize requested format
     Store accepted pixel format
+    Reset stream parser (SYNC_ACQUIRE epoch reset)
     RETURN success
 END PROCEDURE
 ```
 
 ```text
-PROCEDURE ENUM_OR_CAP_DV_TIMINGS(request)
-    Require ADV7604 subdevice
-    IF request.pad != 0 THEN
-        RETURN -EINVAL
-    END IF
+PROCEDURE ENUM_DV_TIMINGS(request)
+    Require request.pad == 0 ELSE RETURN -EINVAL
+    Require ADV7604 subdevice ELSE RETURN -ENODATA
 
-    Forward pad-zeroed query to ADV7604 subdevice
+    Iterate sub_idx = 0..N on ADV7604 subdev enum_dv_timings(pad = PORT_A):
+        Skip any timing rejected by gc550_check_dv_timings() (non-BT.656/1120 or outside gc550_frame_sizes[])
+        WHEN matched index == request.index THEN
+            Copy matched timing, zero request.reserved[], RETURN 0
+        END WHEN
+    END FOR
+    RETURN -EINVAL
+END PROCEDURE
+
+PROCEDURE DV_TIMINGS_CAP(cap)
+    Require cap.pad == 0 ELSE RETURN -EINVAL
+    Query ADV7604 subdev dv_timings_cap(pad = PORT_A), restore cap.pad = 0
 END PROCEDURE
 ```
 
 ```text
 PROCEDURE SET_DIGITAL_VIDEO_TIMINGS(requested_timings)
-    Require ADV7604 subdevice
-    Require video queue to be idle
-    Require BT.656 / BT.1120 timing type
-    Require requested dimensions to be supported in gc550_frame_sizes[]
+    Query ADV7604 DV timings capability cap via gc550_get_dv_timings_cap()
+    Validate requested_timings against cap and gc550_check_dv_timings() ELSE RETURN -EINVAL
 
     Read current ADV7604 timings
-
-    IF current timings already match request THEN
-        RETURN success
+    IF current timings already match request AND dev->pix_fmt matches width/height THEN
+        RETURN 0    /* True no-op; allowed while vb2_is_busy() */
     END IF
 
-    Apply requested timings to ADV7604 HDMI input
+    Require video queue to be idle (vb2_is_busy() == false) ELSE RETURN -EBUSY
 
+    Apply requested timings to ADV7604 HDMI input
     IF receiver rejects timings THEN
         RETURN error
     END IF
 
     Update V4L2 width, height, line length, and image size
     Reconfigure ADV7604 source-pad format
+    Reset stream parser (SYNC_ACQUIRE epoch reset)
 
     RETURN success
 END PROCEDURE
@@ -717,6 +726,7 @@ PROCEDURE STOP_STREAM_RESOURCES(dev, buffer_result)
     Release stream lifecycle mutex
 
     Return all queued/current video buffers with buffer_result
+    Log stream-stop counters and reset stream parser (SYNC_ACQUIRE epoch reset)
 END PROCEDURE
 ```
 
@@ -774,12 +784,14 @@ PROCEDURE PARSE_ORDERED_BYTES(dev, input_bytes)
             Append byte to SAV header
             IF four header bytes have been collected THEN
                 IF SAV checksum is valid THEN
-                    RESERVE_VIDEO_FRAME()
-                    Set parser state to VIDEO_DATA
+                    sav_valid = (!in_reordered_chunk AND (cur_slice_raw_base + idx) >= 8)
+                    sav_mod32k = (cur_slice_raw_base + idx - 8) & 0x7FFF
+                    RESERVE_VIDEO_FRAME(sav_valid, sav_mod32k)
                 ELSE
                     Increment desynchronization counter
                     Mark parser idle
                     Abort current video frame as erroneous
+                    NOTE_BAD_FRAME()   // invalidate votes; if SYNC_SWAPPED & streak >= 2 -> EXIT_SWAPPED
                 END IF
             END IF
 
@@ -788,11 +800,12 @@ PROCEDURE PARSE_ORDERED_BYTES(dev, input_bytes)
             IF five header bytes have been collected THEN
                 IF EAV checksum is valid THEN
                     COMPLETE_VIDEO_FRAME()
-                    Set parser state to IDLE
+                    Set parser state to POST_EAV
                 ELSE
                     Increment desynchronization counter
-                    Abort current video frame as erroneous
                     Set parser state to IDLE
+                    Abort current video frame as erroneous
+                    NOTE_BAD_FRAME()   // invalidate votes; if SYNC_SWAPPED & streak >= 2 -> EXIT_SWAPPED
                 END IF
             END IF
 
@@ -838,11 +851,15 @@ split between USB transfers is not mistaken for payload data.
 ### 7.3 Reserve a video frame
 
 ```text
-PROCEDURE RESERVE_VIDEO_FRAME(dev)
+PROCEDURE RESERVE_VIDEO_FRAME(dev, sav_valid, sav_mod32k)
     IF a previous frame buffer is still active THEN
         Complete previous buffer with ERROR
+        IF NOTE_BAD_FRAME() exited SYNC_SWAPPED THEN
+            RETURN   // do not open a new frame on a corrupted reordered pair
+        END IF
     END IF
 
+    Record last_sav_valid and last_sav_mod32k
     Assign next frame sequence number
     Save SAV header's identifying byte
     Reset current video byte count
@@ -881,26 +898,35 @@ END PROCEDURE
 PROCEDURE COMPLETE_VIDEO_FRAME(dev, EAV_header)
     Detach current buffer from active parser state
 
-    IF frame span is a possible FX3 DMA swap candidate
-       AND EAV identifying byte differs from SAV identifying byte THEN
-
-        Increment swap vote counter
-
-        IF two consecutive candidates have been observed THEN
-            Toggle DMA swap mode
-            Reset swap vote counter and pair accumulator position
+    IF sync_state != SYNC_SWAPPED
+       AND video_pos <= GC550_SWAP_SPAN_LIMIT
+       AND EAV_header.c0 != sav_b0 THEN
+        IF NOT in_reordered_chunk AND last_sav_valid THEN
+            cand = last_sav_mod32k
+            IF swap_votes >= 1 AND cand == vote_anchor_mod32k THEN
+                pair_anchor_mod32k = cand
+                anchor_valid = true
+                pair_pos = 0
+                bad_frame_streak = 0
+                SET_SYNC_STATE(SYNC_SWAPPED)
+            ELSE
+                vote_anchor_mod32k = cand
+                swap_votes = 1
+            END IF
+        ELSE
+            Invalidate swap votes
         END IF
 
+        Clear last_sav_valid
         Complete current buffer with ERROR, if one exists
         Reset video span counter
         RETURN
     END IF
 
-    Reset swap vote counter
-
     IF video span is outside configured frame-size tolerance THEN
         Complete current buffer with ERROR, if one exists
         Reset video span counter
+        NOTE_BAD_FRAME()   // in SYNC_SWAPPED: increment bad_frame_streak; exit at >= 2
         RETURN
     END IF
 
@@ -914,6 +940,14 @@ PROCEDURE COMPLETE_VIDEO_FRAME(dev, EAV_header)
     END IF
 
     Reset video span counter
+    Invalidate tentative swap votes
+    IF EAV_header.c0 == sav_b0 THEN
+        IF sync_state == SYNC_ACQUIRE THEN
+            SET_SYNC_STATE(SYNC_NORMAL)
+        ELSE IF sync_state == SYNC_SWAPPED THEN
+            bad_frame_streak = 0
+        END IF
+    END IF
 END PROCEDURE
 ```
 
@@ -937,39 +971,72 @@ before reserving the next frame.
 
 ---
 
-## 8. FX3 16 KiB DMA pair reordering
+## 8. SAV-anchored synchronization & FX3 16 KiB DMA pair reordering
 
-The stream parser supports a detected swapped state in which each 32 KiB pair of
-stream data must be consumed as its second 16 KiB half followed by its first
-16 KiB half.
+The stream parser uses a 3-state synchronization machine (`SYNC_ACQUIRE`, `SYNC_NORMAL`,
+`SYNC_SWAPPED`) with SAV-derived `mod 32 KiB` pair anchoring (`pair_anchor_mod32k`),
+`16 KiB` pass-through slicing, alignment-tail discard, and asymmetric exit (`bad_frame_streak >= 2`).
 
 ```text
-PROCEDURE PARSE_STREAM_CHUNK(dev, bytes)
-    IF swap mode is disabled OR pair buffer is unavailable THEN
-        PARSE_ORDERED_BYTES(bytes)
-        RETURN
-    END IF
+PROCEDURE PARSE_STREAM_CHUNK(dev, data, len)
+    unaligned_len = (len % 16384) != 0
 
-    WHILE input bytes remain
-        Copy as many bytes as fit into the 32 KiB pair buffer
-        Advance pair-buffer position
+    WHILE len > 0
+        IF sync_state != SYNC_SWAPPED OR NOT anchor_valid OR pair_buf == NULL THEN
+            slice_rem = 16384 - (raw_stream_pos & 0x3FFF)
+            step = min(len, slice_rem)
+            in_reordered_chunk = false
+            cur_slice_raw_base = raw_stream_pos
+            PARSE_ORDERED_BYTES(dev, data, step)
+            raw_stream_pos += step
+            Advance data, len by step
+            CONTINUE
+        END IF
 
-        IF pair buffer now contains a full 32 KiB pair THEN
-            Reset pair-buffer position
+        IF pair_pos == 0 THEN
+            rel_32k = ((raw_stream_pos & 0x7FFF) + 32768 - pair_anchor_mod32k) & 0x7FFF
+            IF rel_32k != 0 THEN
+                skip = min(len, 32768 - rel_32k)
+                Abort active video frame and reset byte parser to IDLE
+                raw_stream_pos += skip
+                Advance data, len by skip
+                CONTINUE
+            END IF
+        END IF
 
-            Parse bytes from second 16 KiB half first
-            Parse bytes from first 16 KiB half second
+        Copy take = min(len, 32768 - pair_pos) into pair_buf + pair_pos
+        pair_pos += take
+        raw_stream_pos += take
+        Advance data, len by take
+
+        IF pair_pos == 32768 THEN
+            pair_pos = 0
+            in_reordered_chunk = true
+            PARSE_ORDERED_BYTES(dev, pair_buf + 16384, 16384)   // Half 1 first
+            in_reordered_chunk = false
+
+            IF sync_state != SYNC_SWAPPED OR NOT anchor_valid THEN
+                CONTINUE   // Discard Half 0 cleanly after swap exit
+            END IF
+
+            in_reordered_chunk = true
+            PARSE_ORDERED_BYTES(dev, pair_buf, 16384)           // Half 0 second
+            in_reordered_chunk = false
         END IF
     END WHILE
+
+    IF unaligned_len THEN
+        IF sync_state == SYNC_SWAPPED OR pair_pos != 0 THEN
+            Abort active video frame and reset byte parser to IDLE
+        END IF
+        Reset raw_stream_pos = 0, pair_pos = 0, invalidate anchor/votes, SET_SYNC_STATE(SYNC_ACQUIRE)
+    END IF
 END PROCEDURE
 ```
 
-The swap detector votes on candidate frame boundaries and changes mode after
-two consecutive candidates. A candidate frame is marked erroneous rather than
-being delivered as a valid frame.
-
-This describes the current implementation; it does not imply that every possible
-DMA phase transition or every resolution has been proven on physical hardware.
+- Swap votes accept any pass-through `sav_mod32k` offset (`0..32,767`, without gating on `(sav & 0x3FFF) == 0`) and require two consecutive agreeing candidates before entering `SYNC_SWAPPED`.
+- Candidate vote frames and discarded alignment tails are never delivered as `DONE` frames.
+- Asymmetric exit (`bad_frame_streak >= 2`) covers `EAV_SPAN_ERR`, short swap-span frames, `SAV_CSUM_ERR`, `EAV_CSUM_ERR`, and `UNCLOSED_ABORT`; offline synthetic replay (`RV-01`..`RV-12`, `14/14 PASS`) exercised these paths, while live hardware cycles on Titan (`Cycles 1..3`) exercised `SYNC_ACQUIRE -> SYNC_NORMAL` without spontaneous FX3 swap occurring.
 
 ---
 
@@ -1093,7 +1160,7 @@ a custom diagnostic ring buffer or debugfs interface:
 
 - **Parser anomalies (`dev_dbg_ratelimited()`, `dynamic_debug`):** Logs unclosed-frame aborts, FX3 DMA swap votes, rejected invalid frame spans, SAV/EAV checksum failures, and EAV sequence mismatches with zero runtime overhead when disabled.
 - **State transitions & errors (`dev_info*()` / `dev_warn_ratelimited()` / `dev_err*()`):** Logs FX3 DMA swap mode switches, USB URB transfer/submission errors, ADV7604 input lock on stream start, and aggregate stream counters (`frames`, `audio_bytes`, `desyncs`, `swap_mode`) on stream stop.
-- **V4L2 status inspection (`VIDIOC_LOG_STATUS`):** Logs GC550 stream/parser summary counters (`active`, `fmt`, `frames`, `audio_bytes`, `desyncs`, `swap`) followed by `v4l2_device_call_all(..., log_status)` for `adv7604` and `adv7511-v4l2`.
+- **V4L2 status inspection (`VIDIOC_LOG_STATUS`):** Logs race-safe `READ_ONCE()` / `WRITE_ONCE()` GC550 stream/parser summary counters (`active`, `fmt`, `frames`, `audio_bytes`, `desyncs`, `swap` derived from `sync_state == GC550_SYNC_SWAPPED`) followed by `v4l2_device_call_all(..., log_status)` for `adv7604` and `adv7511-v4l2`. *(Temporary E1.9-S1 restart telemetry hooks were removed in U2 / E1.9-S7-A.)*
 
 ---
 

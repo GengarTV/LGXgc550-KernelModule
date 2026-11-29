@@ -155,13 +155,13 @@ This cleanly removes `/usr/src/gc550-<version>`, unregisters the package from DK
 
 ### Scrambled / Split / Offset Image After Restarting OBS
 **Cause:**
-The Cypress FX3 controller inside the GC550 uses two 16 KiB DMA buffers in a ping-pong arrangement. Occasionally, stopping and restarting a stream without power-cycling USB can flip the 16 KiB buffer pair order.
+The Cypress FX3 controller inside the GC550 uses two 16 KiB DMA buffers in a ping-pong arrangement. Occasionally, stopping and restarting a stream or recovering from a USB transport error can invert the 16 KiB buffer pair order or shift its phase relative to USB URB boundaries.
 **Fix:**
-`gc550.ko` includes an automatic **16 KiB FX3 DMA swap detector**. Within 2 frames (~33 ms), it detects the early EAV header mismatch and logs:
+`gc550.ko` includes a 3-state **SAV-anchored 16 KiB FX3 DMA synchronization engine** (`SYNC_ACQUIRE`, `SYNC_NORMAL`, `SYNC_SWAPPED`). Within 2 frames (~33 ms), it locks the `mod 32 KiB` SAV phase anchor, aligns pairs by discarding any unaligned entry tail, and logs:
 ```text
-FX3 16 KiB DMA buffer order switched to SWAPPED
+FX3 16 KiB DMA buffer order switched to SWAPPED (anchor=<offset>)
 ```
-and automatically un-swaps the stream. If the hardware ever gets wedged into an unrecoverable state, unplugging the USB 3.0 cable for 2 seconds and plugging it back in will cold-reset the FX3 and ADV7604.
+If swapped mode fails across 2 consecutive bad frames, the parser automatically exits back to `SYNC_ACQUIRE` (`Exiting FX3 DMA swapped mode -> SYNC_ACQUIRE`). If the hardware ever gets wedged into an unrecoverable state, unplugging the USB 3.0 cable for 2 seconds and plugging it back in will cold-reset the FX3 and ADV7604.
 
 ---
 

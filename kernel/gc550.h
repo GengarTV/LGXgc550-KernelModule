@@ -40,7 +40,7 @@
 #include <linux/i2c.h>
 
 #define GC550_DRIVER_NAME	"gc550"
-#define GC550_DRIVER_VERSION	"0.6.0"
+#define GC550_DRIVER_VERSION	"0.7.0"
 
 /* USB Vendor & Product IDs */
 #define USB_VID_AVERMEDIA	0x07ca
@@ -171,6 +171,13 @@ enum gc550_parse_state {
 	GC550_STATE_AUDIO_DATA,
 };
 
+/* Stream parser synchronization state machine */
+enum gc550_sync_state {
+	GC550_SYNC_ACQUIRE = 0,
+	GC550_SYNC_NORMAL,
+	GC550_SYNC_SWAPPED,
+};
+
 /* V4L2 Frame Buffer Wrapper */
 struct gc550_buffer {
 	struct vb2_v4l2_buffer vb;
@@ -198,6 +205,18 @@ struct gc550_stream_parser {
 	u8 swap_votes;
 	u8 *pair_buf;      /* 32 KiB staging buffer when swap_mode is active */
 	u32 pair_pos;
+
+	/* SAV-anchored 16 KiB synchronization & phase-tracking state */
+	enum gc550_sync_state sync_state;
+	u64 raw_stream_pos;
+	u64 cur_slice_raw_base;
+	u16 pair_anchor_mod32k;
+	u16 vote_anchor_mod32k;
+	u16 last_sav_mod32k;
+	u8 bad_frame_streak;
+	bool anchor_valid;
+	bool last_sav_valid;
+	bool in_reordered_chunk;
 };
 
 /* Main Device Structure */
